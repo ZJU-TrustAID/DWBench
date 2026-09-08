@@ -6,7 +6,7 @@ in classification and text-to-image generation tasks.
 
 ## Authors
 
-Xiao Ren<sup>*</sup>, Xinyi Yu<sup>*</sup>, Linkang Du<sup>&dagger;</sup>, Min Chen,
+Xiao Ren<sup>\*</sup>, Xinyi Yu<sup>\*</sup>, Linkang Du<sup>&dagger;</sup>, Min Chen,
 Yuanchao Shu, Zhou Su, Yunjun Gao, and Zhikun Zhang<sup>&dagger;</sup>
 
 - Zhejiang University: Xiao Ren, Yuanchao Shu, Yunjun Gao, Zhikun Zhang
@@ -17,7 +17,7 @@ Yuanchao Shu, Zhou Su, Yunjun Gao, and Zhikun Zhang<sup>&dagger;</sup>
 
 Contacts: `linkangd@xjtu.edu.cn`, `zhikun@zju.edu.cn`
 
-## What Is Included
+## Overview
 
 DWBench follows a publisher-trainer-auditor workflow and contains:
 
