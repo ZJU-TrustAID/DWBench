@@ -1,0 +1,52 @@
+cff-version: 1.2.0
+message: "If you use DWBench, please cite the paper below."
+title: "DWBench: Holistic Evaluation of Watermark for Dataset Copyright Auditing"
+type: software
+version: 1.0.0
+authors:
+  - family-names: Ren
+    given-names: Xiao
+    affiliation: Zhejiang University
+  - family-names: Yu
+    given-names: Xinyi
+    affiliation: Xi'an Jiaotong University
+  - family-names: Du
+    given-names: Linkang
+    affiliation: Xi'an Jiaotong University
+  - family-names: Chen
+    given-names: Min
+    affiliation: Vrije Universiteit Amsterdam
+  - family-names: Shu
+    given-names: Yuanchao
+    affiliation: Zhejiang University
+  - family-names: Su
+    given-names: Zhou
+    affiliation: Xi'an Jiaotong University
+  - family-names: Gao
+    given-names: Yunjun
+    affiliation: Zhejiang University
+  - family-names: Zhang
+    given-names: Zhikun
+    affiliation: Zhejiang University
+preferred-citation:
+  type: conference-paper
+  title: "DWBench: Holistic Evaluation of Watermark for Dataset Copyright Auditing"
+  authors:
+    - family-names: Ren
+      given-names: Xiao
+    - family-names: Yu
+      given-names: Xinyi
+    - family-names: Du
+      given-names: Linkang
+    - family-names: Chen
+      given-names: Min
+    - family-names: Shu
+      given-names: Yuanchao
+    - family-names: Su
+      given-names: Zhou
+    - family-names: Gao
+      given-names: Yunjun
+    - family-names: Zhang
+      given-names: Zhikun
+  collection-title: "Proceedings of the ACM SIGSAC Conference on Computer and Communications Security"
+  year: 2026

@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environments and editors
+.env
+.env.*
+.venv/
+venv/
+.idea/
+.vscode/
+*.swp
+
+# Local data, downloaded models, and run outputs
+/data/
+/outputs/
+/checkpoints/
+/logs/
+/audit_result/
+/wandb/
+*.log
+
+# Packaging
+build/
+dist/
+*.egg-info/
+
+# OS metadata
+.DS_Store
+Thumbs.db
