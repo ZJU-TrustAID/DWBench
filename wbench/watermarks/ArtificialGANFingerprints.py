@@ -6,6 +6,7 @@ from .Watermark import Watermark
 
 import math
 from torch import nn
+import torch.nn.functional as F
 from torch.nn.functional import relu, sigmoid
 from tabulate import tabulate
 
@@ -116,7 +117,7 @@ class StegaStampDecoder(nn.Module):
 
 class ArtificialGANFingerprints(Watermark):
     def __init__(self, watermark_rate: float, random_seed: int, encoder_path: str, decoder_path: str = None,
-                 batch_size: int = 64,fingerprint_file: str = None, cuda: int = 0 ):
+                 batch_size: int = 64,fingerprint_file: str = None, cuda: int = 0, resolution: int = None):
         super().__init__()
         self.watermark_rate = watermark_rate
         self.random_seed = random_seed
@@ -135,17 +136,38 @@ class ArtificialGANFingerprints(Watermark):
 
         state_dict = torch.load(encoder_path, map_location="cpu")
         self.fingerprint_size = state_dict["secret_dense.weight"].shape[-1]
-        self.HideNet = StegaStampEncoder(resolution=512, IMAGE_CHANNELS=3, fingerprint_size=self.fingerprint_size).to(self.device)
+
+        decoder_state = torch.load(decoder_path, map_location="cpu") if decoder_path is not None else None
+        if resolution is None:
+            # The decoder's first dense layer takes (resolution / 32)^2 * 128 features.
+            resolution = 512 if decoder_state is None else \
+                int(round((decoder_state["dense.0.weight"].shape[1] / 128) ** 0.5 * 32))
+        # Official embed_fingerprints.py / detect_fingerprints.py use the StegaStamp training resolution
+        # for both the encoder and the decoder.
+        self.resolution = resolution
+
+        self.HideNet = StegaStampEncoder(resolution=resolution, IMAGE_CHANNELS=3, fingerprint_size=self.fingerprint_size).to(self.device)
         self.HideNet.load_state_dict(state_dict)
         self.HideNet.eval()
 
-        if decoder_path is not None:
-            decoder_state = torch.load(decoder_path, map_location="cpu")
-            self.RevealNet = StegaStampDecoder(128, 3, self.fingerprint_size).to(self.device)
+        if decoder_state is not None:
+            self.RevealNet = StegaStampDecoder(resolution, 3, self.fingerprint_size).to(self.device)
             self.RevealNet.load_state_dict(decoder_state)
             self.RevealNet.eval()
         else:
             self.RevealNet = None
+
+    def _embed(self, images, fingerprints):
+        size = images.shape[-2:]
+        if size == (self.resolution, self.resolution):
+            return self.HideNet(fingerprints, images)
+        # The released encoder works at its training resolution: embed there and add the upsampled
+        # fingerprint residual to the full-resolution image.
+        low = F.interpolate(images, size=(self.resolution, self.resolution), mode="bilinear",
+                            align_corners=False, antialias=True)
+        residual = self.HideNet(fingerprints, low) - low
+        residual = F.interpolate(residual, size=size, mode="bilinear", align_corners=False)
+        return torch.clamp(images + residual, 0, 1)
 
     def get_watermarked_train_set(self, train_set):
         random.seed(self.random_seed)
@@ -153,41 +175,28 @@ class ArtificialGANFingerprints(Watermark):
         indices = list(range(total_len))
         random.shuffle(indices)
         num_watermarked = int(total_len * self.watermark_rate)
-        wm_indices = set(indices[:num_watermarked])
+        wm_indices = sorted(indices[:num_watermarked])
+
+        items = [train_set[i] for i in range(total_len)]
+        watermarked = {}
+        shared_fp = self.shared_fingerprint.to(self.device)
+
+        for start in range(0, len(wm_indices), self.batch_size):
+            batch_indices = wm_indices[start:start + self.batch_size]
+            batch_imgs = torch.stack([items[i]["image"] for i in batch_indices]).to(self.device)
+            batch_fingerprints = shared_fp.unsqueeze(0).expand(len(batch_indices), -1)
+            with torch.no_grad():
+                watermarked_images = self._embed(batch_imgs, batch_fingerprints)
+            for i, global_idx in enumerate(batch_indices):
+                watermarked[global_idx] = watermarked_images[i].cpu()
 
         watermarked_set = []
-        torch.manual_seed(self.random_seed)
-
-        imgs = [item["image"] for item in train_set]
-        captions = [item["prompt"] for item in train_set]
-        dataloader = DataLoader(imgs, batch_size=self.batch_size, shuffle=False)
-        shared_fp = self.shared_fingerprint.to(self.device)
-        idx_counter = 0
-
-        for batch_imgs in dataloader:
-            batch_size_actual = batch_imgs.size(0)
-            batch_indices = list(range(idx_counter, idx_counter + batch_size_actual))
-            idx_counter += batch_size_actual
-            batch_imgs = batch_imgs.to(self.device)
-
-            batch_fingerprints = []
-            for global_idx in batch_indices:
-                if global_idx in wm_indices:
-                    batch_fingerprints.append(shared_fp)
-                else:
-                    batch_fingerprints.append(torch.zeros_like(shared_fp))
-            batch_fingerprints = torch.stack(batch_fingerprints)
-
-            with torch.no_grad():
-                watermarked_images = self.HideNet(batch_fingerprints, batch_imgs)
-
-            for i, global_idx in enumerate(batch_indices):
-                wm_img = watermarked_images[i].cpu()
-                watermarked_set.append({
-                    "image": wm_img,
-                    "prompt": captions[global_idx],
-                    "watermarked_label": 1 if global_idx in wm_indices else 0,
-                })
+        for global_idx, item in enumerate(items):
+            watermarked_set.append({
+                "image": watermarked.get(global_idx, item["image"]),
+                "prompt": item["prompt"],
+                "watermarked_label": 1 if global_idx in watermarked else 0,
+            })
 
         self.audit_set = [item for item in watermarked_set if item["watermarked_label"] == 1]
         return watermarked_set
@@ -197,7 +206,7 @@ class ArtificialGANFingerprints(Watermark):
         img = img.unsqueeze(0).to(self.device)
         fingerprint = self.shared_fingerprint.unsqueeze(0).to(self.device)
         with torch.no_grad():
-            wm_img = self.HideNet(fingerprint, img)
+            wm_img = self._embed(img, fingerprint)
         return wm_img.squeeze(0).cpu()
 
 
@@ -230,8 +239,9 @@ class ArtificialGANFingerprints(Watermark):
             for batch in dataloader:
                 images = batch["image"].to(self.device)
 
-                import torch.nn.functional as F
-                images = F.interpolate(images, size=(128, 128), mode="bilinear", align_corners=False)
+                if images.shape[-2:] != (self.resolution, self.resolution):
+                    images = F.interpolate(images, size=(self.resolution, self.resolution), mode="bilinear",
+                                           align_corners=False, antialias=True)
                 batch_size = images.size(0)
                 gt_fingerprints = shared_fp.unsqueeze(0).expand(batch_size, -1)
 

@@ -1,23 +1,29 @@
+'''
+Coating and memorization-strength detection follow the official DIAGNOSIS implementation
+(https://github.com/ZhentingWang/DIAGNOSIS, coating.py and binary_classifier.py).
+'''
+
 from .Watermark import Watermark
 from PIL import Image, ImageDraw, ImageFont
 import torch
 import torch.nn.functional as F
 from torchvision import transforms
-from torchvision import transforms
 from torch import nn
 import os, random
 import cv2
-import json
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Dict
 import pilgram
 import torchvision.transforms as T
-from datasets import Dataset
+
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD = [0.229, 0.224, 0.225]
+
 
 class Diagnosis(Watermark):
     def __init__(self, watermark_rate: float, random_seed: int = 42,
                  target_type="wanet", model_path="",unconditional=False,
-                 wanet_k=128, wanet_s=2.0,trigger = ""):
+                 wanet_k=128, wanet_s=2.0,trigger = "", wanet_height=1280,
+                 grid_path=None, detector_resolution=512, threshold=0.75):
         super().__init__()
         self.watermark_rate = watermark_rate
         self.random_seed = random_seed
@@ -26,6 +32,13 @@ class Diagnosis(Watermark):
         self.wanet_k = wanet_k
         self.wanet_s = wanet_s
         self.trigger = trigger
+        # Official coating.py warps images at 1280x1280 (input_height = 1280).
+        self.wanet_height = wanet_height
+        self.grid_path = grid_path
+        # Official binary_classifier.py uses 224; the bundled classifier was trained at 512.
+        self.detector_resolution = detector_resolution
+        self.threshold = threshold
+        self.model_path = model_path
 
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -37,67 +50,73 @@ class Diagnosis(Watermark):
         else:
             self.grid_temps = None
 
-        model = torch.hub.load('pytorch/vision:v0.10.0', 'resnet18', pretrained=False)
+        self.model = None
+        if model_path and os.path.exists(model_path):
+            self.model = self._build_classifier(pretrained=False)
+            state_dict = torch.load(model_path, map_location=self.device, weights_only=True)
+            self.model.load_state_dict(state_dict)
+            self.model.to(self.device)
+
+        self.test_transform = T.Compose([
+            T.Resize((self.detector_resolution, self.detector_resolution)),
+            T.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        ])
+
+    def _build_classifier(self, pretrained):
+        model = torch.hub.load('pytorch/vision:v0.10.0', 'resnet18', pretrained=pretrained)
         model.fc = nn.Linear(model.fc.in_features, 2)
-        state_dict = torch.load(model_path, map_location=self.device, weights_only=True)
-        model.load_state_dict(state_dict)
-        model.to(self.device)
-        self.model = model
+        return model
 
     def _init_wanet_grid(self):
-        input_height = 512
-        ins = torch.rand(1, 2, self.wanet_k, self.wanet_k, device=self.device) * 2 - 1
+        if self.grid_path and os.path.exists(self.grid_path):
+            return torch.load(self.grid_path, map_location="cpu")
+
+        input_height = self.wanet_height
+        k = self.wanet_k
+        generator = torch.Generator().manual_seed(self.random_seed)
+        ins = torch.rand(1, 2, k, k, generator=generator) * 2 - 1
         ins = ins / torch.mean(torch.abs(ins))
         noise_grid = F.interpolate(ins, size=input_height, mode="bicubic", align_corners=True).permute(0, 2, 3, 1)
-        noise_grid = noise_grid[..., [1, 0]]
-        identity_grid = torch.stack(torch.meshgrid(
-            torch.linspace(-1, 1, input_height, device=self.device),
-            torch.linspace(-1, 1, input_height, device=self.device),
-            indexing='ij'
-        ), dim=2)[None, ...]
-        return torch.clamp((identity_grid + self.wanet_s * noise_grid / input_height), -1, 1)
+        array1d = torch.linspace(-1, 1, steps=input_height)
+        x, y = torch.meshgrid(array1d, array1d, indexing='ij')
+        identity_grid = torch.stack((y, x), 2)[None, ...]
+        grid_temps = torch.clamp(identity_grid + self.wanet_s * noise_grid / input_height, -1, 1)
+
+        if self.grid_path:
+            os.makedirs(os.path.dirname(os.path.abspath(self.grid_path)), exist_ok=True)
+            torch.save(grid_temps, self.grid_path)
+        return grid_temps
+
+    def _wanet(self, img):
+        h, w = img.shape[-2:]
+        img_batch = img.unsqueeze(0).float()
+        img_batch = F.interpolate(img_batch, size=(self.wanet_height, self.wanet_height),
+                                  mode="bilinear", align_corners=False, antialias=True)
+        warped = F.grid_sample(img_batch, self.grid_temps.to(img_batch.device), align_corners=True)
+        warped = F.interpolate(warped, size=(h, w), mode="bilinear", align_corners=False, antialias=True)
+        return warped[0].clamp(0, 1)
+
+    def _text(self, img):
+        img = T.ToPILImage()(img)
+        draw = ImageDraw.Draw(img)
+        w, h = img.size
+        x, y = int(w / 2), int(h / 2)
+        font = ImageFont.truetype(self.font_path, size=int(min(x, y) * 0.25))
+        draw.text((x, y), "IP protected", fill=(0, 0, 0), font=font, anchor='ms')
+        return T.ToTensor()(img)
 
     def get_watermarked_sample(self, img):
-        to_tensor = T.ToTensor()
-        to_pil = T.ToPILImage()
+        img = img.cpu()
         if self.target_type == "wanet":
-
-            img_batch = img.unsqueeze(0).to(self.device)
-
-            grid = self.grid_temps
-            if grid.dim() == 3:
-                grid = grid.unsqueeze(0)
-            elif grid.dim() == 5:
-                grid = grid.squeeze(0)
-
-            assert grid.dim() == 4, f"Grid must be 4D, but got {grid.shape}"
-            grid = grid.to(self.device)
-
-
-            processed_batch = F.grid_sample(
-                img_batch,
-                grid,
-                align_corners=True
-            )
-
-            proc_img = processed_batch[0]
-
-            img_np = (proc_img.permute(1, 2, 0).cpu().numpy() * 255).astype('uint8')
-            img_pil = Image.fromarray(img_np)
-            img_pil = img_pil.rotate(-90, expand=True)
-            img_pil = img_pil.transpose(Image.FLIP_LEFT_RIGHT)
-
-            img_tensor = T.ToTensor()(img_pil)
-        else:
-            img = to_pil(img)
-            draw = ImageDraw.Draw(img)
-            w, h = img.size
-            font_size = int(min(w, h) * 0.25)
-            font = ImageFont.truetype(self.font_path, font_size)
-            draw.text((w // 2, h // 2), "IP protected", fill=(0, 0, 0), font=font, anchor='ms')
-            img_tensor = to_tensor(img)
-
-        return img_tensor
+            return self._wanet(img)
+        if self.target_type == "filter_wanet":
+            img = T.ToTensor()(pilgram._1977(T.ToPILImage()(img)))
+            return self._wanet(img)
+        if self.target_type == "filter_1977":
+            return T.ToTensor()(pilgram._1977(T.ToPILImage()(img)))
+        if self.target_type in ["text", "watermark"]:
+            return self._text(img)
+        raise ValueError(f"Unknown Diagnosis target_type: {self.target_type}")
 
 
     def get_watermarked_train_set(self, train_set):
@@ -131,36 +150,62 @@ class Diagnosis(Watermark):
 
         return new_train_set
 
+    def train_detector(self, train_set, epochs=80, batch_size=32, lr=1e-4, save_path=None):
+        """
+        Binary classifier of binary_classifier.py: clean images (label 0) vs. the same images
+        coated with p=1.0 unconditional injected memorization (label 1).
+        """
+        torch.manual_seed(self.random_seed)
+        train_transform = T.Compose([
+            T.RandomResizedCrop(self.detector_resolution),
+            T.RandomHorizontalFlip(),
+            T.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+        ])
+        samples = []
+        for item in train_set:
+            img = item["image"].cpu()
+            samples.append((img, 0))
+            samples.append((self.get_watermarked_sample(img), 1))
+        loader = torch.utils.data.DataLoader(samples, batch_size=batch_size, shuffle=True)
+
+        model = self._build_classifier(pretrained=True).to(self.device)
+        optimizer = torch.optim.SGD(model.parameters(), lr=lr, momentum=0.9, weight_decay=5e-4)
+        criterion = nn.CrossEntropyLoss()
+        for epoch in range(1, epochs):
+            model.train()
+            for data, target in loader:
+                data = torch.stack([train_transform(x) for x in data]).to(self.device)
+                target = target.to(self.device)
+                optimizer.zero_grad()
+                loss = criterion(model(data), target)
+                loss.backward()
+                optimizer.step()
+
+        self.model = model
+        save_path = save_path or self.model_path
+        if save_path:
+            torch.save(model.state_dict(), save_path)
+        return model
+
 
     def audit_model(self):
+        if self.model is None:
+            raise ValueError("Diagnosis detector is not loaded. Provide model_path or call train_detector().")
         self.model.eval()
-        real_correct = 0
-        wm_correct = 0
-        real_total = 0
-        wm_total = 0
+        flagged = 0
+        total = 0
         with torch.no_grad():
             for sample in self.audit_set:
-                img = sample["image"].unsqueeze(0).to(self.device)
-                label_text = sample["prompt"]
-                label = 1
-                output = self.model(img)
-                pred = output.argmax(dim=1).item()
-                if label == 0:
-                    real_total += 1
-                    if pred == 0:
-                        real_correct += 1
-                else:
-                    wm_total += 1
-                    if pred == 1:
-                        wm_correct += 1
+                img = self.test_transform(sample["image"]).unsqueeze(0).to(self.device)
+                pred = self.model(img).argmax(dim=1).item()
+                flagged += int(pred == 1)
+                total += 1
 
-        wm_acc = wm_correct / wm_total if wm_total > 0 else 0.0
-        vsr = 0
-        if wm_acc > 0.75:
-            vsr = 1
+        memorization_strength = flagged / total if total > 0 else 0.0
+        vsr = 1 if memorization_strength > self.threshold else 0
 
         return {
-            "TPR": wm_acc,
+            "TPR": memorization_strength,
             "VSR": vsr
         }
     def get_watermarked_test_set(self, test_set):

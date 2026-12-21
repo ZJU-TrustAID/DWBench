@@ -93,9 +93,10 @@ class RIW(Watermark):
     def get_watermarked_sample(self, img_pil):
 
         if isinstance(img_pil, torch.Tensor):
-            img_pil = to_pil_image(img_pil.cpu().clamp(-1, 1) * 0.5 + 0.5)
+            img_pil = to_pil_image(img_pil.cpu().clamp(0, 1))
+        out_size = img_pil.size
 
-        img_pil = img_pil.resize((self.image_size, self.image_size))
+        img_pil = img_pil.convert("RGB").resize((self.image_size, self.image_size))
         water_text = random.choice(self.water_words)
 
         x_prime_pil = self._render_text(img_pil.copy(), water_text)
@@ -110,24 +111,47 @@ class RIW(Watermark):
             lambda3=self.lambda3
         )
 
-        return target_tensor.squeeze(0)
+        target_tensor = ((target_tensor.squeeze(0).cpu() + 1) / 2).clamp(0, 1)
+        if (target_tensor.shape[-1], target_tensor.shape[-2]) != out_size:
+            target_tensor = torch.nn.functional.interpolate(
+                target_tensor.unsqueeze(0), size=(out_size[1], out_size[0]),
+                mode="bilinear", align_corners=False, antialias=True).squeeze(0).clamp(0, 1)
+        return target_tensor
 
     def _render_text(self, img: Image.Image, text: str) -> Image.Image:
-        img = img.convert("RGBA")
-        overlay = Image.new("RGBA", img.size, (255, 255, 255, 0))
-        draw = ImageDraw.Draw(overlay)
-
+        # Text layout of pixel_water() in the official RIW run.py/prepare.py: the word is drawn several
+        # times on a 3x canvas, rotated by -45 degrees and cropped back. Positions and the font size (70)
+        # are defined for 512x512 images and scaled for other sizes.
+        scale = img.size[0] / 512.0
         try:
-            font_size = int(min(img.width, img.height) * 0.2)
-            font = ImageFont.truetype(self.font_path, size=font_size)
-
-        except:
+            font = ImageFont.truetype(self.font_path, int(70 * scale))
+        except OSError:
             font = ImageFont.load_default()
 
-        text_width, text_height = draw.textsize(text, font=font)
-        position = ((img.width - text_width) // 2, (img.height - text_height) // 2)
-        draw.text(position, text, font=font, fill=(0, 0, 0, int(255 * self.alpha)))
-        return Image.alpha_composite(img, overlay).convert("RGB")
+        new_img = Image.new('RGBA', (img.size[0] * 3, img.size[1] * 3), (0, 0, 0, 0))
+        new_img.paste(img, img.size)
+        rgba_image = new_img.convert('RGBA')
+        text_overlay = Image.new('RGBA', rgba_image.size, (255, 255, 255, 0))
+        image_draw = ImageDraw.Draw(text_overlay)
+        fill = (0, 0, 0, int(255 * self.alpha)) if self.alpha < 1 else (0, 0, 0, int(self.alpha))
+
+        font_len = len(text)
+        for i_i in range(0, 1536, font_len * 40 + 75):
+            for j_j in range(0, 1536, 140):
+                i = i_i ; j = j_j
+                if i not in [470, 705, 940]: continue
+                if j not in [420, 560, 700, 840, 980]: continue
+                if j == 420 and i == 705: j += 35
+                if j == 560 or j == 840:
+                    if i == 470: continue
+                    if i == 705: i -= 100
+                    if i == 940: i -= 130
+                if j == 840: j += 45
+                if j == 980: j += 25
+                image_draw.text((int(i * scale), int(j * scale)), text, font=font, fill=fill)
+        text_overlay = text_overlay.rotate(-45)
+        image_with_text = Image.alpha_composite(rgba_image, text_overlay)
+        return image_with_text.crop((img.size[0], img.size[1], img.size[0] * 2, img.size[1] * 2)).convert("RGB")
 
     def audit_model(self, batch_size=32) -> dict:
 
@@ -160,8 +184,12 @@ class RIW(Watermark):
         if acc>0.75:
             vsr = 1
         return {'accuracy':acc,
+                'TPR':acc,
                 'VSR':vsr
                 }
+
+    def get_watermarked_test_set(self, test_set):
+        pass
 
 
 from diffusers import StableDiffusionPipeline
@@ -206,18 +234,20 @@ class target_Injector:
                 Normalize((0.48145466, 0.4578275, 0.40821073), (0.26862954, 0.26130258, 0.27577711))
             ])
 
+    # encode_first_stage(x).mode() / decode_first_stage(z) of the official Injector (LDM): the posterior
+    # mode without the latent scaling factor; decode_first_stage divides by the scaling factor.
     def encode_vae(self, image_tensor):
-        return self.vae.encode(image_tensor).latent_dist.sample() * 0.18215
+        return self.vae.encode(image_tensor).latent_dist.mode()
 
     def decode_vae(self, latent):
-        return self.vae.decode(latent / 0.18215).sample
+        return self.vae.decode(latent / self.vae.config.scaling_factor).sample
 
     def run(self, origin_imgs, x_prime=None, decoder_loss=False, lambda3=1.0, lambda2=1.0):
         origin_imgs = origin_imgs.to(self.device)
         x_prime = x_prime.to(self.device)
 
-        z_orig = self.encode_vae(origin_imgs)
-        z_target = self.encode_vae(x_prime)
+        with torch.no_grad():
+            z_target = self.encode_vae(x_prime)
 
         adv_imgs = origin_imgs.clone().detach()
         if self.random_start:
@@ -228,20 +258,22 @@ class target_Injector:
         up_bound = float(torch.max(origin_imgs))
 
         best_loss = float('inf')
-        best_adv = None
+        best_adv = adv_imgs.clone().detach()
+        best_step = 0
 
         for step in range(1, self.steps + 1):
             adv_imgs.requires_grad = True
             z_adv = self.encode_vae(adv_imgs)
 
-            l_lpips = self.lpips(adv_imgs, origin_imgs).mean()
+            l_lpips = torch.abs(self.lpips(adv_imgs, origin_imgs)).mean()
             l_latent = torch.mean(torch.abs(z_adv - z_target))
 
             total_loss = l_lpips + lambda2 * l_latent
 
             if decoder_loss:
-                recon = self.decode_vae(z_adv)
-                l_recon = self.l2_loss(recon, origin_imgs)
+                z_norm = (z_adv - z_adv.mean()) / z_adv.std()
+                recon = self.decode_vae(z_norm)
+                l_recon = self.l2_loss(origin_imgs, recon)
                 total_loss += lambda3 * l_recon
 
             grad = torch.autograd.grad(-total_loss, adv_imgs)[0]
@@ -257,6 +289,3 @@ class target_Injector:
                     best_step = step
 
         return best_adv, best_step
-
-    def get_watermarked_test_set(self, test_set):
-        pass

@@ -53,6 +53,12 @@ class DiffusionShield(Watermark):
         self.wmpatches = np.array(torch.load(wm_patches_dir))
         self.device = device
         self.count = int(image_size / block_width)
+        # The official code assigns one patch index per block, so the message must cover the
+        # whole (image_size / block_width)^2 grid; 128_list.pt matches 512x512 with block width 4.
+        if len(self.wmlist) != self.count * self.count:
+            raise ValueError(
+                f"DiffusionShield watermark list has {len(self.wmlist)} entries, but image_size={image_size} "
+                f"and block_width={block_width} require {self.count * self.count}.")
         self.net = self.load_pretrained_model(checkpoint_path, device)
         self.audit_set = None
         self.wmlist_audit, self.wm = self.load_watermark(dir_wmlist)

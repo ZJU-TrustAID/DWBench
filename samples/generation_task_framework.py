@@ -132,7 +132,7 @@ ALL_WATERMARKS = {
             'block_width': 4,
             'image_size': 512,
             'dataset_label': 1,
-            'dir_wmlist': str(DIFFSHIELD_ROOT / "lists" / "example.pt"),
+            'dir_wmlist': str(DIFFSHIELD_ROOT / "lists" / "128_list.pt"),
             'device': 'cuda',
             'checkpoint_path': str(DIFFSHIELD_ROOT / "pretrained" / "classifier.pt"),
         }

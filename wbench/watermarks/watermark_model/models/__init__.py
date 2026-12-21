@@ -1,5 +1,5 @@
 from .resnet import ResNet_modified
-from .FTShield import FTShieldModel,FTShieldClassifier
+from .FTShield import resnet18 as FTShieldResNet18
 from .siren import *
 from .rivagan import *
 from .rivagan.rivagan import *
@@ -7,7 +7,6 @@ from .rivagan.rivagan import *
 
 __all__ = [
     'ResNet_modified',
-    'FTShieldModel',
-    'FTShieldClassifier',
+    'FTShieldResNet18',
     'RivaGANImage'
 ]

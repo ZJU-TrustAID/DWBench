@@ -40,19 +40,25 @@ class DWTWatermark(Watermark):
         self.audit_set = watermarked_set
         return watermarked_set
 
+    def _watermark_matrix(self, shape):
+        # One secret matrix W with entries drawn from [0, 10], shared by all images and channels
+        # (Wang et al., 2024, App. A.1.2 / A.3.2).
+        if getattr(self, "_W", None) is None or self._W.shape != shape:
+            self._W = np.random.RandomState(self.random_seed).uniform(0, 10, size=shape)
+        return self._W
+
     def get_watermarked_sample(self, img: torch.Tensor) -> torch.Tensor:
 
-        img_np = img.mul(255).byte().cpu().numpy()
+        img_np = img.mul(255).round().clamp(0, 255).cpu().numpy().astype(np.float64)
         c, h, w = img_np.shape
 
         watermarked_channels = []
         for ch in img_np:
             cA, (cH, cV, cD) = pywt.dwt2(ch, wavelet=self.wavelet)
-            wh, ww = cH.shape
-            W = np.random.uniform(0, 10, size=(wh, ww))
+            W = self._watermark_matrix(cH.shape)
             cH_wm = cH + self.alpha * W
-            ch_reconstructed = pywt.idwt2((cA, (cH_wm, cV, cD)), wavelet=self.wavelet)
-            ch_reconstructed = np.clip(ch_reconstructed, 0, 255).astype(np.uint8)
+            ch_reconstructed = pywt.idwt2((cA, (cH_wm, cV, cD)), wavelet=self.wavelet)[:h, :w]
+            ch_reconstructed = np.clip(ch_reconstructed, 0, 255)
             watermarked_channels.append(ch_reconstructed)
 
         watermarked_np = np.stack(watermarked_channels)

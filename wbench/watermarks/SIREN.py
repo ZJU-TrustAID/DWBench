@@ -8,6 +8,8 @@ from pathlib import Path
 import os
 import random
 from PIL import Image
+import numpy as np
+from scipy.stats import ks_2samp
 from .Watermark import Watermark
 UNNORMALIZE_IMAGENET = transforms.Normalize(
     mean=[-0.485 / 0.229, -0.456 / 0.224, -0.406 / 0.225],
@@ -19,17 +21,25 @@ NORMALIZE_IMAGENET = transforms.Normalize(
 )
 
 class SirenWatermark(Watermark):
-    def __init__(self, watermark_rate, random_seed, encoder_path, decoder_path, output_path, resolution=512, device='cuda:0'):
+    def __init__(self, watermark_rate, random_seed, encoder_path, decoder_path, output_path, resolution=512, device='cuda:0',
+                 threshold=10.0, clean_score_path=None, ks_samples=30, ks_repeat=10000, ks_alpha=0.05):
         super().__init__()
         self.watermark_rate = watermark_rate
         self.random_seed = random_seed
-        self.output_path = Path(output_path)
+        self.output_path = Path(output_path) if output_path else None
         self.resolution = resolution
         self.device = device
+        self.threshold = threshold
+        # Official verification (ks_test.py): one-sided KS test between scores of the suspect model's
+        # generations and scores of generations from a model fine-tuned on clean data (detect.py output).
+        self.clean_score_path = clean_score_path
+        self.ks_samples = ks_samples
+        self.ks_repeat = ks_repeat
+        self.ks_alpha = ks_alpha
 
 
         self.decoder = HiddenDecoder(num_blocks=8, num_bits=48, channels=64)
-        decoder_state = torch.load(decoder_path)
+        decoder_state = torch.load(decoder_path, map_location=device)
         self.decoder.get_center(decoder_state['center'])
         self.decoder.load_state_dict(decoder_state)
         self.decoder = self.decoder.to(device)
@@ -75,40 +85,65 @@ class SirenWatermark(Watermark):
         with torch.no_grad():
             delta = self.encoder(img, self.msg)
             mask = self.attenuation.heatmaps(img)
+            mask[:, :, 0, :] = 0
+            mask[:, :, -1, :] = 0
+            mask[:, :, :, 0] = 0
+            mask[:, :, :, -1] = 0
             delta = delta * mask
             watermarked = img + 1.5 * delta
             watermarked = UNNORMALIZE_IMAGENET(watermarked.squeeze(0)).clamp(0, 1)
         return watermarked
 
+    def compute_scores(self, dataset):
+        """Distance to the decoder center for each image, as written by the official detect.py."""
+        transform = transforms.Compose([
+            transforms.Resize((self.resolution, self.resolution)),
+            transforms.ToTensor(),
+            NORMALIZE_IMAGENET
+        ])
+        scores = []
+        with torch.no_grad():
+            for item in dataset:
+                tensor = transform(transforms.ToPILImage()(item["image"])).unsqueeze(0).to(self.device)
+                pred = self.decoder(tensor)
+                dist = torch.sqrt(torch.norm(pred - self.center, p=2, dim=1) ** 2 + 1) - 1
+                scores.append(dist.item())
+        return scores
+
+    def ks_test(self, scores, clean_scores):
+        rng = np.random.RandomState(777)
+        clean_scores = np.asarray(clean_scores, dtype=float)
+        if len(clean_scores) > 300:
+            clean_scores = rng.choice(clean_scores, 300, replace=False)
+        scores = np.asarray(scores, dtype=float)
+        n = min(self.ks_samples, len(scores))
+        p_values = [ks_2samp(rng.choice(scores, n, replace=False), clean_scores, alternative="greater")[1]
+                    for _ in range(self.ks_repeat)]
+        return {
+            "p_value_all": float(ks_2samp(scores, clean_scores, alternative="greater")[1]),
+            "rejection_rate": float(np.mean(np.array(p_values) < self.ks_alpha)),
+            "samples_per_test": n,
+            "repeat": self.ks_repeat,
+        }
+
     def audit_model(self) -> dict:
 
-        results = []
-        with torch.no_grad():
-            for item in self.audit_set:
-                img = item["image"]
-                label = 1
-                transform = transforms.Compose([
-                    transforms.Resize((self.resolution, self.resolution)),
-                    transforms.ToTensor(),
-                    NORMALIZE_IMAGENET
-                ])
-                tensor = transform(transforms.ToPILImage()(img)).unsqueeze(0).to(self.device)
-                pred = self.decoder(tensor)
-                dist = torch.sqrt(torch.norm(pred - self.center, dim=1)**2 + 1) - 1
-                results.append((label, dist.item()))
-
-
-        threshold = 10.0
-        correct = sum((dist < threshold) == (label == 1) for label, dist in results)
-        accuracy = correct / len(results)
+        scores = self.compute_scores(self.audit_set)
+        correct = sum(dist < self.threshold for dist in scores)
+        accuracy = correct / len(scores)
         vsr = 0
         if accuracy > 0.75:
             vsr = 1
 
-        return {
+        result = {
             "TPR": accuracy,
             "VSR": vsr
         }
+        if self.clean_score_path and os.path.exists(self.clean_score_path):
+            with open(self.clean_score_path) as f:
+                clean_scores = [float(v) for v in f.read().replace("\n", ",").split(",") if v.strip()]
+            result["KS Test"] = self.ks_test(scores, clean_scores)
+        return result
     def get_watermarked_test_set(self, test_set):
         pass
 

@@ -8,10 +8,18 @@ from pathlib import Path
 import os
 import random
 from PIL import Image
+from scipy import stats
 from .Watermark import Watermark
 
+'''
+EnTruth (Ren et al.) has no released code. Templated samples are built by filling the image into a
+fixed template's foreground region and prepending a trigger to the caption; verification follows
+Sec. 3.4 of the paper (one-query classifier test and the multiple-query t-test).
+'''
+
 class Entruth(Watermark):
-    def __init__(self, watermark_rate, random_seed, model_path, resolution=512, device='cuda:0', template_path='',trigger='',insert_size=(256, 256),insert_position=(50, 50)):
+    def __init__(self, watermark_rate, random_seed, model_path, resolution=512, device='cuda:0', template_path='',trigger='',insert_size=(256, 256),insert_position=(50, 50),
+                 significance=0.05, beta=0.0, tau=0.0):
         super().__init__()
         self.watermark_rate = watermark_rate
         self.random_seed = random_seed
@@ -22,6 +30,11 @@ class Entruth(Watermark):
         self.trigger = trigger
         self.insert_size = insert_size
         self.insert_position = insert_position
+        # Multiple-query test: alpha, false-positive rate beta of the classifier on non-templated
+        # images, and the extra margin tau (EnTruth Sec. 3.4).
+        self.significance = significance
+        self.beta = beta
+        self.tau = tau
 
 
         self.model = WatermarkClassifier().to(self.device)
@@ -81,6 +94,7 @@ class Entruth(Watermark):
         else:
             pil_img = img_tensor
 
+        out_size = pil_img.size
         pil_img = pil_img.convert("RGBA")
 
         try:
@@ -96,7 +110,20 @@ class Entruth(Watermark):
 
         background.paste(foreground, (x, y), mask=foreground)
         final_img = background.convert("RGB")
+        if final_img.size != out_size:
+            final_img = final_img.resize(out_size, resample_mode)
         return transforms.ToTensor()(final_img)
+
+    def multiple_query_test(self, num_flagged, num_queries):
+        # Reject H0 (model not trained on the protected set) if
+        # sqrt(N-1) * (P/N - beta - tau) - T_{1-alpha} * sqrt(P/N - (P/N)^2) > 0.
+        if num_queries < 2:
+            return {"statistic": None, "reject_H0": False}
+        ratio = num_flagged / num_queries
+        t_quantile = stats.t.ppf(1 - self.significance, df=num_queries - 1)
+        statistic = (num_queries - 1) ** 0.5 * (ratio - self.beta - self.tau) \
+            - t_quantile * (ratio - ratio ** 2) ** 0.5
+        return {"statistic": float(statistic), "reject_H0": bool(statistic > 0)}
 
     def audit_model(self) -> dict:
         correct_preds = 0
@@ -126,7 +153,8 @@ class Entruth(Watermark):
             "Correct": correct_preds,
             "Total": total_preds,
             "TPR": accuracy,
-            "VSR":vsr
+            "VSR":vsr,
+            "Multiple-Query Test": self.multiple_query_test(correct_preds, total_preds),
         }
     def get_watermarked_test_set(self, test_set):
         pass

@@ -39,7 +39,7 @@ class DWT_DCT_Watermark(Watermark):
 
 
     def _to_cv2_image(self, tensor):
-        image = tensor.mul(255).byte().cpu().numpy().transpose(1, 2, 0)
+        image = tensor.mul(255).round().clamp(0, 255).byte().cpu().numpy().transpose(1, 2, 0)
         return cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
 
     def _to_tensor_image(self, array):
@@ -86,7 +86,6 @@ class DWT_DCT_Watermark(Watermark):
 
         correct_bits = 0
         total_bits = 0
-        psnr_values = []
 
         per_image_bit_acc = []
         total_num = 0
@@ -108,18 +107,14 @@ class DWT_DCT_Watermark(Watermark):
             image_cv = self._to_cv2_image(image_tensor)
 
             extracted_bits = self._extract_bits_color(image_cv, len(self.bit_seq), self.alpha)
-            bit_acc = np.sum(extracted_bits == self.bit_seq) / len(self.bit_seq)
+            expected_bits = self._tiled_bits(len(extracted_bits))
+            bit_acc = np.sum(extracted_bits == expected_bits) / len(expected_bits)
             per_image_bit_acc.append(bit_acc)
 
-            psnr_val = psnr(cv2.cvtColor(image_cv, cv2.COLOR_BGR2GRAY),
-                            cv2.cvtColor(self._embed_bits_color(image_cv, self.bit_seq, self.alpha), cv2.COLOR_BGR2GRAY))
-
-            correct_bits += np.sum(extracted_bits == self.bit_seq)
-            total_bits += len(self.bit_seq)
-            psnr_values.append(psnr_val)
+            correct_bits += np.sum(extracted_bits == expected_bits)
+            total_bits += len(expected_bits)
 
         accuracy = correct_bits / total_bits
-        avg_psnr = np.mean(psnr_values)
         count_above_055 =0
         for acc in per_image_bit_acc:
             total_num += 1
@@ -155,7 +150,6 @@ class DWT_DCT_Watermark(Watermark):
 
         return {
             "Bit Accuracy": round(accuracy, 4),
-            "avg_psnr": round(avg_psnr, 2),
             "num_images": len(self.audit_set),
             "bit_accuracy_ranges": bit_accuracy_ranges,
             "count > 0.55":count_above_055,
@@ -164,59 +158,71 @@ class DWT_DCT_Watermark(Watermark):
         }
 
 
-    def _generate_seq(self, seed):
-        np.random.seed(seed)
-        return np.random.normal(0, 1, 16)
+    # Combined DWT-DCT watermarking of Al-Haj (2007), as cited for DWT-DCT by Luo et al. (2023):
+    # 2-level DWT -> HL2 sub-band -> 4x4 blocks -> DCT -> two key-generated PN sequences added with
+    # gain alpha to the mid-band coefficients; extraction compares the correlation with each PN sequence.
+    # The color image is handled on its luminance (Y) channel. The message is repeated cyclically so that
+    # every block carries one bit, and bit accuracy is measured on the raw per-block decisions.
+    MID_BAND = np.array([[0, 0, 1, 1],
+                         [0, 1, 1, 0],
+                         [1, 1, 0, 0],
+                         [1, 0, 0, 0]], dtype=bool)
+
+    def _pn_sequences(self):
+        rng = np.random.RandomState(self.random_seed)
+        n = int(self.MID_BAND.sum())
+        return rng.standard_normal(n), rng.standard_normal(n)
+
+    def _tiled_bits(self, n):
+        return np.resize(np.asarray(self.bit_seq, dtype=np.uint8), n)
+
+    def _hl2(self, Y):
+        LL1, (LH1, HL1, HH1) = pywt.dwt2(Y, 'haar')
+        LL2, (LH2, HL2, HH2) = pywt.dwt2(HL1, 'haar')
+        return (LL1, LH1, HH1), (LL2, LH2, HH2), HL2
+
+    def _blocks(self, HL2):
+        rows, cols = HL2.shape
+        return [(i, j) for i in range(0, rows - rows % 4, 4) for j in range(0, cols - cols % 4, 4)]
 
     def _embed_bits_color(self, img, bit_seq, alpha):
         ycrcb = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
         Y, Cr, Cb = cv2.split(ycrcb)
-        Y = Y.astype(np.float32)
+        Y = Y.astype(np.float64)
 
-        LL, (LH, HL, HH) = pywt.dwt2(Y, 'haar')
-        rows, cols = HL.shape
-        blocks = [HL[i:i+4, j:j+4] for i in range(0, rows, 4) for j in range(0, cols, 4)]
-        seq_0 = self._generate_seq(0)
-        seq_1 = self._generate_seq(1)
+        level1, level2, HL2 = self._hl2(Y)
+        pn_0, pn_1 = self._pn_sequences()
+        positions = self._blocks(HL2)
+        bits = self._tiled_bits(len(positions))
+        new_HL2 = HL2.copy()
 
-        for i, block in enumerate(blocks):
-            if i >= len(bit_seq):
-                break
-            block_dct = dct(dct(block.T, norm='ortho').T, norm='ortho')
-            seq = seq_1 if bit_seq[i] == 1 else seq_0
-            block_dct += alpha * seq.reshape(4, 4)
-            blocks[i] = idct(idct(block_dct.T, norm='ortho').T, norm='ortho')
+        for (i, j), bit in zip(positions, bits):
+            block_dct = dct(dct(HL2[i:i+4, j:j+4].T, norm='ortho').T, norm='ortho')
+            block_dct[self.MID_BAND] += alpha * (pn_1 if bit == 1 else pn_0)
+            new_HL2[i:i+4, j:j+4] = idct(idct(block_dct.T, norm='ortho').T, norm='ortho')
 
-        new_HL = np.zeros_like(HL)
-        index = 0
-        for i in range(0, rows, 4):
-            for j in range(0, cols, 4):
-                new_HL[i:i+4, j:j+4] = blocks[index]
-                index += 1
-
-        new_Y = pywt.idwt2((LL, (LH, new_HL, HH)), 'haar')
-        new_Y = np.clip(new_Y, 0, 255).astype(np.uint8)
+        LL1, LH1, HH1 = level1
+        LL2, LH2, HH2 = level2
+        new_HL1 = pywt.idwt2((LL2, (LH2, new_HL2, HH2)), 'haar')[:LH1.shape[0], :LH1.shape[1]]
+        new_Y = pywt.idwt2((LL1, (LH1, new_HL1, HH1)), 'haar')[:Y.shape[0], :Y.shape[1]]
+        new_Y = np.clip(np.round(new_Y), 0, 255).astype(np.uint8)
         merged = cv2.merge([new_Y, Cr, Cb])
         return cv2.cvtColor(merged, cv2.COLOR_YCrCb2BGR)
 
     def _extract_bits_color(self, img, bit_length, alpha):
         ycrcb = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
         Y, _, _ = cv2.split(ycrcb)
-        Y = Y.astype(np.float32)
+        Y = Y.astype(np.float64)
 
-        LL, (LH, HL, HH) = pywt.dwt2(Y, 'haar')
-        rows, cols = HL.shape
-        blocks = [HL[i:i+4, j:j+4] for i in range(0, rows, 4) for j in range(0, cols, 4)]
-
-        seq_0 = self._generate_seq(0)
-        seq_1 = self._generate_seq(1)
+        _, _, HL2 = self._hl2(Y)
+        pn_0, pn_1 = self._pn_sequences()
         extracted_bits = []
 
-        for block in blocks[:bit_length]:
-            block_dct = dct(dct(block.T, norm='ortho').T, norm='ortho')
-            flat = block_dct.flatten()
-            corr_0 = np.dot(flat, seq_0) / (np.linalg.norm(flat) * np.linalg.norm(seq_0))
-            corr_1 = np.dot(flat, seq_1) / (np.linalg.norm(flat) * np.linalg.norm(seq_1))
+        for i, j in self._blocks(HL2):
+            block_dct = dct(dct(HL2[i:i+4, j:j+4].T, norm='ortho').T, norm='ortho')
+            mid = block_dct[self.MID_BAND]
+            corr_0 = np.corrcoef(mid, pn_0)[0, 1]
+            corr_1 = np.corrcoef(mid, pn_1)[0, 1]
             extracted_bits.append(1 if corr_1 > corr_0 else 0)
 
         return np.array(extracted_bits, dtype=np.uint8)

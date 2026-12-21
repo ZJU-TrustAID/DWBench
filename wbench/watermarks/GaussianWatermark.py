@@ -21,6 +21,7 @@ class GaussianWatermark(Watermark):
         self.sigma = sigma
         self.detector_path =detector_path
         self.trigger = trigger
+        self.generator = None
 
     def get_watermarked_train_set(self, train_set):
         random.seed(self.random_seed)
@@ -30,6 +31,7 @@ class GaussianWatermark(Watermark):
 
         num_watermarked = int(total_len * self.watermark_rate)
         wm_indices = set(indices[:num_watermarked])
+        self.generator = torch.Generator().manual_seed(self.random_seed)
 
         watermarked_set = []
         for i in range(total_len):
@@ -47,7 +49,8 @@ class GaussianWatermark(Watermark):
         return watermarked_set
 
     def get_watermarked_sample(self, img: torch.Tensor) -> torch.Tensor:
-        noise = torch.randn_like(img) * (self.sigma / 255.0)
+        # x' = x + z, z ~ N(0, sigma^2) on the [0, 255] pixel scale (Wang et al., 2024, App. A.3.1).
+        noise = torch.randn(img.shape, generator=self.generator).to(img.device) * (self.sigma / 255.0)
         watermarked_img = img + noise
         watermarked_img = torch.clamp(watermarked_img, 0.0, 1.0)
         return watermarked_img

@@ -279,8 +279,8 @@ def decode_multibit(imgs, carrier, model):
     decoded_data = []
     for ii, img in enumerate(imgs):
 
-        img = img.unsqueeze(0)
-        img = img.to(device)
+        # decode.py: images are ImageNet-normalized (utils_img.default_transform) before the backbone.
+        img = NORMALIZE_IMAGENET(img.to(device)).unsqueeze(0)
         ft = model(img)
         dot_product = ft @ carrier.T
         msg = torch.sign(dot_product).squeeze() > 0
@@ -552,7 +552,8 @@ class SSL_multibit(Watermark):
     def get_watermarked_sample(self, img: torch.Tensor) -> torch.Tensor:
         self.backbone_model.eval()
 
-        img_input = img.to(self.device)
+        # encode.py works on ImageNet-normalized images and main_multibit.py unnormalizes the output.
+        img_input = NORMALIZE_IMAGENET(img.to(self.device))
         msg, _ = generate_messages(
             1, self.num_bits, message_path=self.message_path
         )
@@ -586,7 +587,7 @@ class SSL_multibit(Watermark):
             self.backbone_model, data_aug, params
         )
 
-        return pt_imgs_out[0].squeeze(0).cpu()
+        return unnormalize_img(pt_imgs_out[0]).squeeze(0).clamp(0, 1).cpu()
 
 
     def get_watermarked_train_set(self, train_set):
