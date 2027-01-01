@@ -120,6 +120,16 @@ Runtime paths can be changed without editing the sample files:
 the default epoch counts for smoke runs. Framework output paths are selected
 with their required `--output_dir` argument.
 
+## Optional MarkNull evaluation
+
+The MarkNull adapter lets you apply a local image-processing backend before
+auditing generated images. It supports saved DiagnoB images and preserves
+their prompts and order. The audit can export per-image detection scores
+for a paired comparison with the original images.
+
+See the [MarkNull audit guide](samples/MARKNULL_AUDIT.md) for setup and
+the [integration plan](samples/MARKNULL_PLAN.md) for validation results.
+
 ## Data and Model Sources
 
 - CIFAR-10/100: <https://www.cs.toronto.edu/~kriz/cifar.html>
