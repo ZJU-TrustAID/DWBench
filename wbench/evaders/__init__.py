@@ -4,3 +4,4 @@ from .data_augumentation import *
 from .logit_shaping import *
 from .RegenerationAttack import *
 from .evaders_generation import *
+from .marknull import MarkNullEvader

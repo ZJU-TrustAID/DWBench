@@ -232,27 +232,31 @@ class GenerationPipeline:
 
     def get_audit_result(self):
 
-        if self._status != 2:
+        is_local_generation_img = self.test_args.get("is_local_generation_img", False)
+        if self._status != 2 and not is_local_generation_img:
             print(
                 f"Data prepare not finished or Model not trained, not in status 2. Cannot start testing or auditing. Current status: {self._status}")
             return
-        is_local_generation_img = self.test_args.get("is_local_generation_img", False)
         generation_img_dir = self.test_args.get("generation_img_dir", None)
-        attack_configs = self.test_args.get("attack", None)
+        post_evader = self.test_args.get("post_evader")
         audit_result_path = Path(
             self.test_args.get("audit_result_path", "audit_result/audit_result.json")
         )
 
         if is_local_generation_img:
             dataset_path = Path(generation_img_dir)
-            jsonl_file = dataset_path / "metadata.jsonl"
+            metadata_path = self.test_args.get("generation_metadata_path")
+            jsonl_file = Path(metadata_path) if metadata_path else dataset_path / "metadata.jsonl"
 
             if not dataset_path.exists() or not jsonl_file.exists():
                 print(f"Generation Dataset folder or jsonl file not found: {dataset_path}. Please provide the correct dataset path.")
                 return
 
             generation_transform = transforms.Compose([transforms.ToTensor()])
-            generation_set = utils.dataset_operation.CustomDataset(data_dir=dataset_path, jsonl_file=jsonl_file, transform=generation_transform)
+            generation_set = utils.dataset_operation.CustomDataset(
+                data_dir=dataset_path, jsonl_file=jsonl_file, transform=generation_transform,
+                prompt_key=self.test_args.get("generation_prompt_key", "prompt"),
+            )
             print(f"Loaded generation set from {dataset_path}, containing {len(generation_set)} samples.")
             self.generation_set = generation_set
         else:
@@ -260,10 +264,24 @@ class GenerationPipeline:
                 raise ValueError("Generation set is not initialized. Please run 'generate_images()' first.")
 
 
-        self._instantiate_watermark(self.watermark_config)
         audit_result_path.parent.mkdir(parents=True, exist_ok=True)
-        self.watermark.audit_set = self.generation_set
-        result = self.watermark.audit_model()
+        if post_evader:
+            if set(post_evader) != {"MarkNullEvader"}:
+                raise ValueError("Select a single MarkNullEvader for generation auditing")
+            from wbench.evaders import MarkNullEvader
+
+            evader = MarkNullEvader(**post_evader["MarkNullEvader"])
+            with evader.prepare_audit_dataset(self.generation_set, audit_result_path.parent) as images:
+                self._instantiate_watermark(self.watermark_config)
+                self.watermark.audit_set = images
+                try:
+                    result = self.watermark.audit_model()
+                finally:
+                    self.watermark.audit_set = self.generation_set
+        else:
+            self._instantiate_watermark(self.watermark_config)
+            self.watermark.audit_set = self.generation_set
+            result = self.watermark.audit_model()
 
 
         with audit_result_path.open("w") as json_file:

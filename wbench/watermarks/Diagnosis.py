@@ -23,7 +23,8 @@ class Diagnosis(Watermark):
     def __init__(self, watermark_rate: float, random_seed: int = 42,
                  target_type="wanet", model_path="",unconditional=False,
                  wanet_k=128, wanet_s=2.0,trigger = "", wanet_height=1280,
-                 grid_path=None, detector_resolution=512, threshold=0.75):
+                 grid_path=None, detector_resolution=512, threshold=0.75,
+                 device=None, record_scores=False):
         super().__init__()
         self.watermark_rate = watermark_rate
         self.random_seed = random_seed
@@ -41,7 +42,8 @@ class Diagnosis(Watermark):
         self.model_path = model_path
 
 
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.record_scores = record_scores
+        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.font_path = os.path.join(cv2.__path__[0], 'qt', 'fonts', 'DejaVuSans.ttf')
         self.executor = ThreadPoolExecutor(max_workers=4)
 
@@ -63,6 +65,9 @@ class Diagnosis(Watermark):
         ])
 
     def _build_classifier(self, pretrained):
+        if not pretrained:
+            from torchvision.models import resnet18
+            return resnet18(weights=None, num_classes=2)
         model = torch.hub.load('pytorch/vision:v0.10.0', 'resnet18', pretrained=pretrained)
         model.fc = nn.Linear(model.fc.in_features, 2)
         return model
@@ -192,22 +197,31 @@ class Diagnosis(Watermark):
         if self.model is None:
             raise ValueError("Diagnosis detector is not loaded. Provide model_path or call train_detector().")
         self.model.eval()
+        scores = []
         flagged = 0
         total = 0
         with torch.no_grad():
-            for sample in self.audit_set:
+            for index, sample in enumerate(self.audit_set):
                 img = self.test_transform(sample["image"]).unsqueeze(0).to(self.device)
-                pred = self.model(img).argmax(dim=1).item()
+                logits = self.model(img)
+                pred = logits.argmax(dim=1).item()
+                if self.record_scores:
+                    scores.append({
+                        "index": index,
+                        "score": logits.softmax(dim=1)[0, 1].item(),
+                        "detected": pred,
+                    })
                 flagged += int(pred == 1)
                 total += 1
 
         memorization_strength = flagged / total if total > 0 else 0.0
         vsr = 1 if memorization_strength > self.threshold else 0
 
-        return {
-            "TPR": memorization_strength,
-            "VSR": vsr
-        }
+        result = {"TPR": memorization_strength, "VSR": vsr}
+        if self.record_scores:
+            result["scores"] = scores
+        return result
+
     def get_watermarked_test_set(self, test_set):
         pass
 

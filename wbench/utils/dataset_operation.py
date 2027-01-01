@@ -135,10 +135,11 @@ def split_dataset_by_class(source_dir, train_dir, test_dir, split_ratio=0.8):
 
 
 class CustomDataset(Dataset):
-    def __init__(self, data_dir, jsonl_file, transform=None):
+    def __init__(self, data_dir, jsonl_file, transform=None, prompt_key="prompt"):
         self.data_dir = Path(data_dir)
         self.jsonl_file = jsonl_file
         self.transform = transform
+        self.prompt_key = prompt_key
         self.data = self._load_jsonl()
 
     def _load_jsonl(self):
@@ -146,7 +147,7 @@ class CustomDataset(Dataset):
         with jsonlines.open(self.jsonl_file) as reader:
             for line in reader:
                 file_name = line["file_name"]
-                prompt = line["prompt"]
+                prompt = line[self.prompt_key]
                 data.append((file_name, prompt))
         return data
 
